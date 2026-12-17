@@ -34,14 +34,13 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           df -h
 
-      - name: Install cross-compilers, kernel tools, and debootstrap
+      - name: Install cross-compilers, kernel tools, and QEMU
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev dwarves cpio kmod curl \
+            bc bison flex libssl-dev libelf-dev dwarves cpio kmod curl xz-utils \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3 \
-            debootstrap debian-archive-keyring qemu-user qemu-user-binfmt \
-            binfmt-support arch-install-scripts zip git
+            qemu-user qemu-user-binfmt binfmt-support arch-install-scripts zip git
 
       - name: Clone and compile mainline kernel for gtowifi
         run: |
@@ -123,27 +122,32 @@ jobs:
           cp work/lk2nd-raw.img work/payload/lk2nd.img
           printf "SEANDROIDENFORCE" >> work/payload/lk2nd.img
 
-      - name: Bootstrap base Debian ARM64 rootfs
+      - name: Download official Debian ARM64 rootfs tarball
         run: |
-          DEB_MIRROR="http://debian.org"
+          GH="https://github.com"
+          REL="${{ github.event.inputs.debian_release }}"
           mkdir -p work/rootfs
-          sudo debootstrap --arch=arm64 --foreign \
-            --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
-            "${{ github.event.inputs.debian_release }}" work/rootfs "$DEB_MIRROR/debian/"
+
+          # Download official debuerreotype Debian ARM64 rootfs tarball
+          curl -L -f -o work/debian-base.tar.xz \
+            "$GH/debuerreotype/docker-debian-artifacts/raw/dist-arm64v8/$REL/slim/rootfs.tar.xz"
+
+          sudo tar -xpf work/debian-base.tar.xz -C work/rootfs
+          rm -f work/debian-base.tar.xz
+
+          # Copy QEMU binary and DNS config for chroot package installation
           sudo cp /usr/bin/qemu-aarch64 work/rootfs/usr/bin/
-          sudo chroot work/rootfs /debootstrap/debootstrap --second-stage
+          sudo cp /etc/resolv.conf work/rootfs/etc/resolv.conf
 
       - name: Configure Debian, Desktop, Mesa, and Networking
         run: |
-          DEB_MIRROR="http://debian.org"
-          SEC_MIRROR="http://debian.org"
           echo "gtowifi" | sudo tee work/rootfs/etc/hostname
 
-          cat << EOF | sudo tee work/rootfs/etc/apt/sources.list
-          deb $DEB_MIRROR/debian ${{ github.event.inputs.debian_release }} main contrib non-free non-free-firmware
-          deb $DEB_MIRROR/debian ${{ github.event.inputs.debian_release }}-updates main contrib non-free non-free-firmware
-          deb $SEC_MIRROR/debian-security ${{ github.event.inputs.debian_release }}-security main contrib non-free non-free-firmware
-          EOF
+          # Enable contrib, non-free, and non-free-firmware in existing debian.sources
+          if [ -f work/rootfs/etc/apt/sources.list.d/debian.sources ]; then
+            sudo sed -i 's/Components: main/Components: main contrib non-free non-free-firmware/g' \
+              work/rootfs/etc/apt/sources.list.d/debian.sources
+          fi
 
           if [ "${{ github.event.inputs.desktop_env }}" = "xfce" ]; then
             DESKTOP_PKGS="xfce4 xfce4-goodies lightdm lightdm-gtk-greeter"
