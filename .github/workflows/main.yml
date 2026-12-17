@@ -1,0 +1,192 @@
+name: Build Mainline Kernel + RTL88xxAU + Debian TWRP ZIP (gtowifi)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Kernel branch in msm89x7-mainline/linux'
+        required: true
+        default: 'msm89x7/7.1.3'
+      lk2nd_version:
+        description: 'Release tag from msm8916-mainline/lk2nd'
+        required: true
+        default: '23.1'
+      debian_release:
+        description: 'Debian Release (trixie or bookworm)'
+        required: true
+        default: 'trixie'
+      desktop_env:
+        description: 'Desktop Environment (lxqt or xfce)'
+        required: true
+        default: 'lxqt'
+
+jobs:
+  build-all:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Install cross-compilers, kernel tools, and debootstrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves cpio kmod curl \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3 \
+            debootstrap qemu-user qemu-user-binfmt binfmt-support arch-install-scripts zip git
+
+      - name: Clone and compile mainline kernel + gtowifi kconfigs
+        run: |
+          git clone --depth 1 -b "${{ github.event.inputs.kernel_branch }}" \
+            https://github.com work/kernel
+          git clone --depth 1 -b lineage-23.2 \
+            https://github.com work/device_tree
+
+          mkdir -p work/kout work/payload
+          cd work/kernel
+
+          # Merge base msm8937 defconfig with Yaron's gtowifi device kconfigs
+          make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- msm8937_defconfig
+          if [ -d "../device_tree/kconfigs" ]; then
+            ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+              ./scripts/kconfig/merge_config.sh -m -O ../kout ../kout/.config ../device_tree/kconfigs/*.config
+          fi
+
+          # Ensure CFG80211, MAC80211, and USB Wi-Fi dependencies are enabled for rtl88xxau
+          ./scripts/config --file ../kout/.config \
+            -e CFG80211 \
+            -e MAC80211 \
+            -e USB_NET_DRIVERS \
+            -e WLAN
+          make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+          # Compile Image.gz, DTBs, and kernel modules
+          make -j$(nproc) O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image.gz dtbs modules
+          make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../payload modules_install
+
+          # Copy kernel Image.gz and gtowifi Device Tree Blob
+          cp ../kout/arch/arm64/boot/Image.gz ../payload/
+          find ../kout/arch/arm64/boot/dts/qcom -name "*gtowifi*.dtb" -exec cp {} ../payload/sdm429-samsung-gtowifi.dtb \;
+
+      - name: Cross-compile out-of-tree rtl88xxau (88XXau.ko) driver
+        run: |
+          git clone --depth 1 https://github.com work/rtl8812au
+          KVER=$(make -s -C work/kout kernelrelease)
+          KSRC=$(realpath work/kout)
+
+          cd work/rtl8812au
+          make -j$(nproc) \
+            ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            KSRC="$KSRC" \
+            KVER="$KVER" \
+            CONFIG_PLATFORM_I386_PC=n \
+            CONFIG_PLATFORM_ARM64_RPI=y \
+            modules
+
+          mkdir -p "../payload/lib/modules/$KVER/extra"
+          cp 88XXau.ko "../payload/lib/modules/$KVER/extra/"
+          aarch64-linux-gnu-strip --strip-unneeded "../payload/lib/modules/$KVER/extra/88XXau.ko"
+          depmod -b ../payload "$KVER"
+
+          # Remove build/source symlinks from modules directory before zipping
+          find ../payload/lib/modules -type l -delete
+
+      - name: Download official lk2nd-msm8952 and append Samsung boot trailer
+        run: |
+          curl -L -f -o work/lk2nd-raw.img \
+            "https://github.com{{ github.event.inputs.lk2nd_version }}/lk2nd-msm8952.img"
+
+          # Append Samsung SEANDROIDENFORCE trailer so stock bootloader accepts the image
+          cp work/lk2nd-raw.img work/payload/lk2nd.img
+          printf "SEANDROIDENFORCE" >> work/payload/lk2nd.img
+
+      - name: Bootstrap base Debian ARM64 rootfs
+        run: |
+          mkdir -p work/rootfs
+          sudo debootstrap --arch=arm64 --foreign "${{ github.event.inputs.debian_release }}" work/rootfs http://debian.org
+          sudo cp /usr/bin/qemu-aarch64 work/rootfs/usr/bin/
+          sudo chroot work/rootfs /debootstrap/debootstrap --second-stage
+
+      - name: Configure Debian, Desktop, Mesa, and Networking
+        run: |
+          echo "gtowifi" | sudo tee work/rootfs/etc/hostname
+
+          cat << 'EOF' | sudo tee work/rootfs/etc/apt/sources.list
+          deb http://debian.org ${{ github.event.inputs.debian_release }} main contrib non-free non-free-firmware
+          deb http://debian.org ${{ github.event.inputs.debian_release }}-updates main contrib non-free non-free-firmware
+          deb http://debian.org ${{ github.event.inputs.debian_release }}-security main contrib non-free non-free-firmware
+          EOF
+
+          if [ "${{ github.event.inputs.desktop_env }}" = "xfce" ]; then
+            DESKTOP_PKGS="xfce4 xfce4-goodies lightdm lightdm-gtk-greeter"
+          else
+            DESKTOP_PKGS="lxqt-core sddm"
+          fi
+
+          cat << EOF | sudo tee work/rootfs/setup.sh
+          #!/bin/bash
+          set -e
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            $DESKTOP_PKGS xorg xserver-xorg-video-fbdev \
+            mesa-vulkan-drivers libgl1-mesa-dri \
+            network-manager network-manager-gnome wpasupplicant wireless-regdb \
+            firmware-realtek usb-modeswitch iw \
+            sudo nano dbus-x11 policykit-1 systemd-timesyncd
+
+          # Auto-load 88XXau module at boot
+          echo "88XXau" > /etc/modules-load.d/rtl88xxau.conf
+
+          # Prevent NetworkManager MAC randomization issues with rtl88xxau
+          mkdir -p /etc/NetworkManager/conf.d
+          cat << 'NMCONF' > /etc/NetworkManager/conf.d/rtl88xxau.conf
+          [device]
+          wifi.scan-rand-mac-address=no
+          NMCONF
+
+          echo "root:root" | chpasswd
+          useradd -m -G sudo,video,audio,netdev -s /bin/bash debian
+          echo "debian:debian" | chpasswd
+
+          systemctl enable NetworkManager
+          apt-get clean
+          rm -rf /var/lib/apt/lists/*
+          EOF
+
+          sudo chmod +x work/rootfs/setup.sh
+          sudo arch-chroot work/rootfs /setup.sh
+          sudo rm -f work/rootfs/setup.sh work/rootfs/usr/bin/qemu-aarch64
+
+      - name: Compress Debian ARM64 rootfs tarball
+        run: |
+          sudo tar -czpf work/payload/debian-arm64-gtowifi.tar.gz -C work/rootfs .
+          sudo rm -rf work/rootfs
+
+      - name: Assemble TWRP Flashable ZIP
+        run: |
+          mkdir -p work/zip_build/META-INF/com/google/android
+          cp installer/update-binary work/zip_build/META-INF/com/google/android/update-binary
+          touch work/zip_build/META-INF/com/google/android/updater-script
+          chmod +x work/zip_build/META-INF/com/google/android/update-binary
+
+          mv work/payload work/zip_build/payload
+
+          cd work/zip_build
+          zip -r0 "../../debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi.zip" META-INF payload
+
+      - name: Upload TWRP Flashable ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi
+          path: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi.zip
+          retention-days: 14
+          
