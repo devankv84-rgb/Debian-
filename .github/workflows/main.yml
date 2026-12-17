@@ -42,26 +42,27 @@ jobs:
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3 \
             debootstrap qemu-user qemu-user-binfmt binfmt-support arch-install-scripts zip git
 
-      - name: Clone and compile mainline kernel + gtowifi kconfigs
+      - name: Clone and compile mainline kernel for gtowifi
         run: |
           GH="https://github.com"
           git clone --depth 1 -b "${{ github.event.inputs.kernel_branch }}" \
             "$GH/msm89x7-mainline/linux.git" work/kernel
-          git clone --depth 1 -b lineage-23.2 \
-            "$GH/yarons/gtowifi_lineageos.git" work/device_tree
 
           mkdir -p work/kout work/payload
           cd work/kernel
 
-          # Merge base msm8937 defconfig with Yaron's gtowifi device kconfigs
-          make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- msm8937_defconfig
-          if [ -d "../device_tree/kconfigs" ]; then
-            ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-              ./scripts/kconfig/merge_config.sh -m -O ../kout ../kout/.config ../device_tree/kconfigs/*.config
-          fi
+          # Use shared msm8916_defconfig (base defconfig for msm89x7-mainline)
+          make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- msm8916_defconfig
 
-          # Ensure CFG80211, MAC80211, and USB Wi-Fi dependencies are enabled for rtl88xxau
+          # Enable MSM8937/SDM429 SoC drivers, Adreno GPU, USB OTG, and Wi-Fi dependencies
           ./scripts/config --file ../kout/.config \
+            -e PINCTRL_MSM8937 \
+            -e MSM_GCC_8937 \
+            -e DRM_MSM \
+            -e USB_EHCI_MSM \
+            -e USB_CHIPIDEA \
+            -e USB_CHIPIDEA_UDC \
+            -e USB_CHIPIDEA_HOST \
             -e CFG80211 \
             -e MAC80211 \
             -e USB_NET_DRIVERS \
@@ -75,6 +76,7 @@ jobs:
           # Copy kernel Image.gz and gtowifi Device Tree Blob
           cp ../kout/arch/arm64/boot/Image.gz ../payload/
           find ../kout/arch/arm64/boot/dts/qcom -name "*gtowifi*.dtb" -exec cp {} ../payload/sdm429-samsung-gtowifi.dtb \;
+          ls -lh ../payload/sdm429-samsung-gtowifi.dtb
 
       - name: Cross-compile out-of-tree rtl88xxau (88XXau.ko) driver
         run: |
