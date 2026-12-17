@@ -38,7 +38,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev dwarves cpio kmod curl \
+            bc bison flex libssl-dev libelf-dev dwarves cpio kmod curl xz-utils \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3 \
             qemu-user qemu-user-binfmt binfmt-support arch-install-scripts zip git
 
@@ -164,7 +164,7 @@ jobs:
             mesa-vulkan-drivers libgl1-mesa-dri \
             network-manager network-manager-gnome wpasupplicant wireless-regdb \
             firmware-realtek usb-modeswitch iw \
-            sudo nano dbus-x11 policykit-1 systemd-timesyncd
+            sudo nano dbus-x11 polkitd pkexec systemd-timesyncd
 
           # Auto-load 88XXau module at boot if built
           echo "88XXau" > /etc/modules-load.d/rtl88xxau.conf
