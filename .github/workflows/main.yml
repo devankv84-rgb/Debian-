@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: 'Kernel branch in msm89x7-mainline/linux'
+        description: 'Kernel branch in yarons/linux_msm89x7'
         required: true
-        default: 'msm89x7/7.1.3'
+        default: 'gtowifi/android-7.2.8-r21'
       lk2nd_version:
         description: 'Release tag from msm8916-mainline/lk2nd'
         required: true
@@ -46,12 +46,12 @@ jobs:
         run: |
           GH="https://github.com"
           git clone --depth 1 -b "${{ github.event.inputs.kernel_branch }}" \
-            "$GH/msm89x7-mainline/linux.git" work/kernel
+            "$GH/yarons/linux_msm89x7.git" work/kernel
 
           mkdir -p work/kout work/payload
           cd work/kernel
 
-          # Use shared msm8916_defconfig (base defconfig for msm89x7-mainline)
+          # Use shared msm8916_defconfig
           make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- msm8916_defconfig
 
           # Enable MSM8937/SDM429 SoC drivers, Adreno GPU, USB OTG, and Wi-Fi dependencies
@@ -197,4 +197,3 @@ jobs:
           name: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi
           path: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi.zip
           retention-days: 14
-          
