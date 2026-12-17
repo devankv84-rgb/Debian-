@@ -44,10 +44,11 @@ jobs:
 
       - name: Clone and compile mainline kernel + gtowifi kconfigs
         run: |
+          GH="https://github.com"
           git clone --depth 1 -b "${{ github.event.inputs.kernel_branch }}" \
-            https://github.com work/kernel
+            "$GH/msm89x7-mainline/linux.git" work/kernel
           git clone --depth 1 -b lineage-23.2 \
-            https://github.com work/device_tree
+            "$GH/yarons/gtowifi_lineageos.git" work/device_tree
 
           mkdir -p work/kout work/payload
           cd work/kernel
@@ -77,7 +78,8 @@ jobs:
 
       - name: Cross-compile out-of-tree rtl88xxau (88XXau.ko) driver
         run: |
-          git clone --depth 1 https://github.com work/rtl8812au
+          GH="https://github.com"
+          git clone --depth 1 "$GH/aircrack-ng/rtl8812au.git" work/rtl8812au
           KVER=$(make -s -C work/kout kernelrelease)
           KSRC=$(realpath work/kout)
 
@@ -101,8 +103,9 @@ jobs:
 
       - name: Download official lk2nd-msm8952 and append Samsung boot trailer
         run: |
+          GH="https://github.com"
           curl -L -f -o work/lk2nd-raw.img \
-            "https://github.com{{ github.event.inputs.lk2nd_version }}/lk2nd-msm8952.img"
+            "$GH/msm8916-mainline/lk2nd/releases/download/${{ github.event.inputs.lk2nd_version }}/lk2nd-msm8952.img"
 
           # Append Samsung SEANDROIDENFORCE trailer so stock bootloader accepts the image
           cp work/lk2nd-raw.img work/payload/lk2nd.img
@@ -110,19 +113,22 @@ jobs:
 
       - name: Bootstrap base Debian ARM64 rootfs
         run: |
+          DEB="http://debian.org"
           mkdir -p work/rootfs
-          sudo debootstrap --arch=arm64 --foreign "${{ github.event.inputs.debian_release }}" work/rootfs http://debian.org
+          sudo debootstrap --arch=arm64 --foreign "${{ github.event.inputs.debian_release }}" work/rootfs "$DEB/debian/"
           sudo cp /usr/bin/qemu-aarch64 work/rootfs/usr/bin/
           sudo chroot work/rootfs /debootstrap/debootstrap --second-stage
 
       - name: Configure Debian, Desktop, Mesa, and Networking
         run: |
+          DEB="http://debian.org"
+          SEC="http://debian.org"
           echo "gtowifi" | sudo tee work/rootfs/etc/hostname
 
-          cat << 'EOF' | sudo tee work/rootfs/etc/apt/sources.list
-          deb http://debian.org ${{ github.event.inputs.debian_release }} main contrib non-free non-free-firmware
-          deb http://debian.org ${{ github.event.inputs.debian_release }}-updates main contrib non-free non-free-firmware
-          deb http://debian.org ${{ github.event.inputs.debian_release }}-security main contrib non-free non-free-firmware
+          cat << EOF | sudo tee work/rootfs/etc/apt/sources.list
+          deb $DEB/debian ${{ github.event.inputs.debian_release }} main contrib non-free non-free-firmware
+          deb $DEB/debian ${{ github.event.inputs.debian_release }}-updates main contrib non-free non-free-firmware
+          deb $SEC/debian-security ${{ github.event.inputs.debian_release }}-security main contrib non-free non-free-firmware
           EOF
 
           if [ "${{ github.event.inputs.desktop_env }}" = "xfce" ]; then
