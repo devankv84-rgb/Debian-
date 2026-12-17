@@ -38,7 +38,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev dwarves cpio kmod curl xz-utils \
+            bc bison flex libssl-dev libelf-dev dwarves cpio kmod curl \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3 \
             qemu-user qemu-user-binfmt binfmt-support arch-install-scripts zip git
 
@@ -122,20 +122,19 @@ jobs:
           cp work/lk2nd-raw.img work/payload/lk2nd.img
           printf "SEANDROIDENFORCE" >> work/payload/lk2nd.img
 
-      - name: Download official Debian ARM64 rootfs tarball
+      - name: Export official Debian ARM64 rootfs via Docker
         run: |
-          GH="https://github.com"
           REL="${{ github.event.inputs.debian_release }}"
           mkdir -p work/rootfs
 
-          # Download official debuerreotype Debian ARM64 rootfs tarball
-          curl -L -f -o work/debian-base.tar.xz \
-            "$GH/debuerreotype/docker-debian-artifacts/raw/dist-arm64v8/$REL/slim/rootfs.tar.xz"
+          # Pull official ARM64 Debian slim image and export its clean root filesystem
+          docker pull --platform linux/arm64 "debian:${REL}-slim"
+          CID=$(docker create --platform linux/arm64 "debian:${REL}-slim")
+          docker export "$CID" | sudo tar -xpf - -C work/rootfs
+          docker rm "$CID"
 
-          sudo tar -xpf work/debian-base.tar.xz -C work/rootfs
-          rm -f work/debian-base.tar.xz
-
-          # Copy QEMU binary and DNS config for chroot package installation
+          # Remove Docker-specific marker file and copy QEMU + DNS for chroot setup
+          sudo rm -f work/rootfs/.dockerenv
           sudo cp /usr/bin/qemu-aarch64 work/rootfs/usr/bin/
           sudo cp /etc/resolv.conf work/rootfs/etc/resolv.conf
 
