@@ -1,4 +1,4 @@
-name: Build Mainline Kernel + RTL88xxAU + Debian TWRP ZIP (gtowifi)
+name: Build Mainline Kernel + RTL88xxAU + Debian TWRP ZIP (gtolte SM-T295)
 
 on:
   workflow_dispatch:
@@ -42,7 +42,7 @@ jobs:
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3 \
             qemu-user qemu-user-binfmt binfmt-support arch-install-scripts zip git
 
-      - name: Clone and compile mainline kernel for gtowifi
+      - name: Clone and compile mainline kernel for gtolte (SM-T295)
         run: |
           GH="https://github.com"
           git clone --depth 1 -b "${{ github.event.inputs.kernel_branch }}" \
@@ -77,10 +77,14 @@ jobs:
           make -j$(nproc) O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image.gz dtbs modules
           make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../payload modules_install
 
-          # Copy kernel Image.gz and gtowifi Device Tree Blob
+          # Copy kernel Image.gz and gtolte (SM-T295) Device Tree Blob
           cp ../kout/arch/arm64/boot/Image.gz ../payload/
-          find ../kout/arch/arm64/boot/dts/qcom -name "*gtowifi*.dtb" -exec cp {} ../payload/sdm429-samsung-gtowifi.dtb \;
-          ls -lh ../payload/sdm429-samsung-gtowifi.dtb
+          find ../kout/arch/arm64/boot/dts/qcom -name "*gtolte*.dtb" -exec cp {} ../payload/sdm429-samsung-gtolte.dtb \;
+          if [ ! -f ../payload/sdm429-samsung-gtolte.dtb ]; then
+            echo "gtolte DTB not found in branch, falling back to gtowifi DTB..."
+            find ../kout/arch/arm64/boot/dts/qcom -name "*gtowifi*.dtb" -exec cp {} ../payload/sdm429-samsung-gtolte.dtb \;
+          fi
+          ls -lh ../payload/sdm429-samsung-gtolte.dtb
 
       - name: Cross-compile out-of-tree rtl88xxau (88XXau.ko) driver (optional fallback to mainline rtw88)
         run: |
@@ -140,7 +144,7 @@ jobs:
 
       - name: Configure Debian, Desktop, Mesa, and Networking
         run: |
-          echo "gtowifi" | sudo tee work/rootfs/etc/hostname
+          echo "gtolte" | sudo tee work/rootfs/etc/hostname
 
           # Enable contrib, non-free, and non-free-firmware in existing debian.sources
           if [ -f work/rootfs/etc/apt/sources.list.d/debian.sources ]; then
@@ -191,7 +195,7 @@ jobs:
 
       - name: Compress Debian ARM64 rootfs tarball
         run: |
-          sudo tar -czpf work/payload/debian-arm64-gtowifi.tar.gz -C work/rootfs .
+          sudo tar -czpf work/payload/debian-arm64-gtolte.tar.gz -C work/rootfs .
           sudo rm -rf work/rootfs
 
       - name: Assemble TWRP Flashable ZIP
@@ -204,11 +208,11 @@ jobs:
           mv work/payload work/zip_build/payload
 
           cd work/zip_build
-          zip -r0 "../../debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi.zip" META-INF payload
+          zip -r0 "../../debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtolte.zip" META-INF payload
 
       - name: Upload TWRP Flashable ZIP Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi
-          path: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi.zip
+          name: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtolte
+          path: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtolte.zip
           retention-days: 14
