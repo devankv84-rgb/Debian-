@@ -54,7 +54,7 @@ jobs:
           # Use shared msm8916_defconfig
           make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- msm8916_defconfig
 
-          # Enable MSM8937/SDM429 SoC drivers, Adreno GPU, USB OTG, and Wi-Fi dependencies
+          # Enable MSM8937/SDM429 SoC drivers, Adreno GPU, USB OTG, and native RTW88 8812AU/8821AU drivers
           ./scripts/config --file ../kout/.config \
             -e PINCTRL_MSM8937 \
             -e MSM_GCC_8937 \
@@ -66,7 +66,11 @@ jobs:
             -e CFG80211 \
             -e MAC80211 \
             -e USB_NET_DRIVERS \
-            -e WLAN
+            -e WLAN \
+            -e WLAN_VENDOR_REALTEK \
+            -m RTW88 \
+            -m RTW88_8812AU \
+            -m RTW88_8821AU
           make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 
           # Compile Image.gz, DTBs, and kernel modules
@@ -78,7 +82,7 @@ jobs:
           find ../kout/arch/arm64/boot/dts/qcom -name "*gtowifi*.dtb" -exec cp {} ../payload/sdm429-samsung-gtowifi.dtb \;
           ls -lh ../payload/sdm429-samsung-gtowifi.dtb
 
-      - name: Cross-compile out-of-tree rtl88xxau (88XXau.ko) driver
+      - name: Cross-compile out-of-tree rtl88xxau (88XXau.ko) driver (optional fallback to mainline rtw88)
         run: |
           GH="https://github.com"
           git clone --depth 1 "$GH/aircrack-ng/rtl8812au.git" work/rtl8812au
@@ -86,19 +90,24 @@ jobs:
           KSRC=$(realpath work/kout)
 
           cd work/rtl8812au
-          make -j$(nproc) \
+          MODDIR=$(pwd)
+          if make -j$(nproc) \
             ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             KSRC="$KSRC" \
             KVER="$KVER" \
+            EXTRA_CFLAGS="-I$MODDIR/include -Wno-error" \
             CONFIG_PLATFORM_I386_PC=n \
             CONFIG_PLATFORM_ARM64_RPI=y \
-            modules
-
-          mkdir -p "../payload/lib/modules/$KVER/extra"
-          cp 88XXau.ko "../payload/lib/modules/$KVER/extra/"
-          aarch64-linux-gnu-strip --strip-unneeded "../payload/lib/modules/$KVER/extra/88XXau.ko"
-          depmod -b ../payload "$KVER"
+            modules; then
+            mkdir -p "../payload/lib/modules/$KVER/extra"
+            cp 88XXau.ko "../payload/lib/modules/$KVER/extra/"
+            aarch64-linux-gnu-strip --strip-unneeded "../payload/lib/modules/$KVER/extra/88XXau.ko"
+            depmod -b ../payload "$KVER"
+            echo "Out-of-tree 88XXau.ko built successfully."
+          else
+            echo "Out-of-tree 88XXau.ko skipped; using mainline rtw88_8812au / rtw88_8821au modules."
+          fi
 
           # Remove build/source symlinks from modules directory before zipping
           find ../payload/lib/modules -type l -delete
@@ -151,7 +160,7 @@ jobs:
             firmware-realtek usb-modeswitch iw \
             sudo nano dbus-x11 policykit-1 systemd-timesyncd
 
-          # Auto-load 88XXau module at boot
+          # Auto-load 88XXau module at boot if built
           echo "88XXau" > /etc/modules-load.d/rtl88xxau.conf
 
           # Prevent NetworkManager MAC randomization issues with rtl88xxau
