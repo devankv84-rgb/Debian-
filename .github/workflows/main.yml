@@ -1,27 +1,31 @@
-name: Build Debian Loop-Mount TWRP ZIP (gtolte)
+name: Build Direct Debian TWRP ZIP (LOS 20 4.9 Kernel)
 
 on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: 'Kernel branch in yarons/linux_msm89x7'
+        description: 'Branch in LineageOS/android_kernel_samsung_sdm429'
         required: true
-        default: 'gtowifi/android-7.2.8-r21'
+        default: 'lineage-20'
+      kernel_defconfig:
+        description: 'Kernel defconfig (verify gtolte/gtowifi defconfig name in repo)'
+        required: true
+        default: 'gtowifi_defconfig'
       debian_release:
-        description: 'Debian Release (trixie or bookworm)'
+        description: 'Debian Release (bookworm or trixie)'
         required: true
-        default: 'trixie'
+        default: 'bookworm'
       desktop_env:
-        description: 'Desktop Environment (lxqt or xfce)'
+        description: 'Desktop Environment (xfce or lxqt)'
         required: true
-        default: 'lxqt'
+        default: 'xfce'
       system_img_mb:
-        description: 'Raw ext4 system.img size in MB (placed at /data/debian/system.img)'
+        description: 'Raw ext4 system.img size in MB (must fit SM-T295 system partition)'
         required: true
-        default: '4096'
+        default: '2560'
 
 jobs:
-  build-loop-twrp:
+  build-direct-4-9:
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -34,55 +38,89 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           df -h
 
-      - name: Install cross-compilers, kernel tools, and QEMU
+      - name: Install build tools, Clang, QEMU, and packaging deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev dwarves cpio kmod curl xz-utils \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3 e2fsprogs \
-            mkbootimg qemu-user qemu-user-binfmt binfmt-support arch-install-scripts zip git
+            bc bison flex libssl-dev libelf-dev cpio kmod curl xz-utils \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu clang-12 lld-12 llvm-12 \
+            python3 e2fsprogs mkbootimg qemu-user qemu-user-binfmt binfmt-support \
+            arch-install-scripts zip git
 
-      - name: Clone and compile mainline kernel
+      - name: Setup Clang 12.0.5 toolchain (or fallback to clang-12)
+        run: |
+          mkdir -p work/toolchain
+          if [ ! -x /usr/bin/clang-12 ]; then
+            echo "clang-12 not found in apt; aborting."
+            exit 1
+          fi
+          clang-12 --version
+
+      - name: Clone and compile LineageOS 20 4.9 kernel
         run: |
           GH="https://github.com"
           git clone --depth 1 -b "${{ github.event.inputs.kernel_branch }}" \
-            "$GH/yarons/linux_msm89x7.git" work/kernel
+            "$GH/LineageOS/android_kernel_samsung_sdm429.git" work/kernel
 
           mkdir -p work/kout work/payload work/kout_modules
           cd work/kernel
 
-          make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- msm8916_defconfig
+          DEFCONFIG="${{ github.event.inputs.kernel_defconfig }}"
+          if [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
+            echo "Defconfig $DEFCONFIG not found. Available gto/sdm429 configs:"
+            ls arch/arm64/configs/ | grep -iE 'gto|sdm429|msm89' || true
+            exit 1
+          fi
+
+          make O=../kout \
+            ARCH=arm64 \
+            CC=clang-12 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            "$DEFCONFIG"
 
           ./scripts/config --file ../kout/.config \
             -e BLK_DEV_INITRD \
             -e BLK_DEV_LOOP \
             -e EXT4_FS \
             -e RD_GZIP \
-            -e PINCTRL_MSM8937 \
-            -e MSM_GCC_8937 \
-            -e DRM_MSM \
-            -e USB_EHCI_MSM \
-            -e USB_CHIPIDEA \
-            -e USB_CHIPIDEA_UDC \
-            -e USB_CHIPIDEA_HOST \
+            -e CGROUPS \
+            -e CGROUP_FREEZER \
+            -e CGROUP_DEVICE \
+            -e CGROUP_CPUACCT \
+            -e MEMCG \
+            -e NAMESPACES \
+            -e PID_NS \
+            -e NET_NS \
             -e CFG80211 \
             -e MAC80211 \
             -e USB_NET_DRIVERS \
-            -e WLAN \
-            -e WLAN_VENDOR_REALTEK \
-            -m RTW88 \
-            -m RTW88_8812AU \
-            -m RTW88_8821AU
-          make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+            -e WLAN
 
-          make -j$(nproc) O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image.gz dtbs modules
-          make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../kout_modules modules_install
+          make O=../kout \
+            ARCH=arm64 \
+            CC=clang-12 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            olddefconfig
 
-          cp ../kout/arch/arm64/boot/Image.gz ../work/Image.gz
-          DTB_PATH=$(find ../kout/arch/arm64/boot/dts/qcom -name "*gtowifi*.dtb" | head -n 1)
-          test -n "$DTB_PATH"
-          cp "$DTB_PATH" ../work/sdm429-samsung-gtowifi.dtb
-          ls -lh ../work/sdm429-samsung-gtowifi.dtb
+          make -j$(nproc) O=../kout \
+            ARCH=arm64 \
+            CC=clang-12 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            Image.gz-dtb modules
+
+          make O=../kout \
+            ARCH=arm64 \
+            CC=clang-12 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            INSTALL_MOD_PATH=../kout_modules \
+            modules_install
+
+          cp ../kout/arch/arm64/boot/Image.gz-dtb ../work/Image.gz-dtb
+          ls -lh ../work/Image.gz-dtb
 
       - name: Cross-compile out-of-tree rtl88xxau (88XXau.ko)
         run: |
@@ -95,6 +133,8 @@ jobs:
           MODDIR=$(pwd)
           if make -j$(nproc) \
             ARCH=arm64 \
+            CC=clang-12 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             KSRC="$KSRC" \
             KVER="$KVER" \
@@ -108,7 +148,7 @@ jobs:
             depmod -b ../kout_modules "$KVER"
             echo "Out-of-tree 88XXau.ko built successfully."
           else
-            echo "Out-of-tree 88XXau.ko skipped; using mainline rtw88 modules."
+            echo "Out-of-tree 88XXau.ko build skipped."
           fi
 
           find ../kout_modules/lib/modules -type l -delete
@@ -128,7 +168,7 @@ jobs:
           sudo cp "$QEMU_BIN" work/rootfs/usr/bin/
           sudo cp /etc/resolv.conf work/rootfs/etc/resolv.conf
 
-      - name: Configure Debian, Desktop, Mesa, and Networking
+      - name: Configure Debian, Desktop (fbdev), and 4.9 workarounds
         run: |
           echo "gtolte" | sudo tee work/rootfs/etc/hostname
 
@@ -137,10 +177,10 @@ jobs:
               work/rootfs/etc/apt/sources.list.d/debian.sources
           fi
 
-          if [ "${{ github.event.inputs.desktop_env }}" = "xfce" ]; then
-            DESKTOP_PKGS="xfce4 xfce4-goodies lightdm lightdm-gtk-greeter"
+          if [ "${{ github.event.inputs.desktop_env }}" = "lxqt" ]; then
+            DESKTOP_PKGS="lxqt-core lightdm lightdm-gtk-greeter"
           else
-            DESKTOP_PKGS="lxqt-core sddm"
+            DESKTOP_PKGS="xfce4 xfce4-goodies lightdm lightdm-gtk-greeter"
           fi
 
           cat << EOF | sudo tee work/rootfs/setup.sh
@@ -150,12 +190,17 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             $DESKTOP_PKGS xorg xserver-xorg-video-fbdev \
-            mesa-vulkan-drivers libgl1-mesa-dri \
             network-manager network-manager-gnome wpasupplicant wireless-regdb \
             firmware-realtek usb-modeswitch iw busybox-static \
             sudo nano dbus-x11 polkitd pkexec systemd-timesyncd
 
           echo "88XXau" > /etc/modules-load.d/rtl88xxau.conf
+
+          mkdir -p /etc/lightdm/lightdm.conf.d
+          cat << 'LDMCONF' > /etc/lightdm/lightdm.conf.d/50-fbdev-4.9.conf
+          [LightDM]
+          logind-check-graphical=false
+          LDMCONF
 
           mkdir -p /etc/NetworkManager/conf.d
           cat << 'NMCONF' > /etc/NetworkManager/conf.d/rtl88xxau.conf
@@ -167,7 +212,7 @@ jobs:
           useradd -m -G sudo,video,audio,netdev -s /bin/bash debian
           echo "debian:debian" | chpasswd
 
-          systemctl enable NetworkManager
+          systemctl enable NetworkManager lightdm
           apt-get clean
           rm -rf /var/lib/apt/lists/*
           EOF
@@ -176,9 +221,9 @@ jobs:
           sudo arch-chroot work/rootfs /setup.sh
           sudo rm -f work/rootfs/setup.sh work/rootfs/usr/bin/qemu-aarch64*
 
-      - name: Build ARM64 loop-mount initramfs for /data/debian/system.img
+      - name: Build ARM64 initramfs mounting system partition directly
         run: |
-          mkdir -p work/initrd/bin work/initrd/proc work/initrd/sys work/initrd/dev work/initrd/mnt/data work/initrd/newroot
+          mkdir -p work/initrd/bin work/initrd/proc work/initrd/sys work/initrd/dev work/initrd/newroot
           sudo cp work/rootfs/bin/busybox work/initrd/bin/busybox
 
           cat << 'EOF' > work/initrd/init
@@ -188,38 +233,27 @@ jobs:
           mount -t sysfs sysfs /sys
           mount -t devtmpfs devtmpfs /dev
 
-          USERDATA=""
+          SYS_DEV=""
           for i in $(seq 1 10); do
             for P in \
-              /dev/block/bootdevice/by-name/userdata \
-              /dev/block/platform/soc/*/by-name/userdata \
-              /dev/block/by-name/userdata; do
+              /dev/block/bootdevice/by-name/system \
+              /dev/block/platform/soc/*/by-name/system \
+              /dev/block/by-name/system; do
               if [ -b "$P" ]; then
-                USERDATA="$P"
+                SYS_DEV="$P"
                 break 2
               fi
             done
             sleep 1
           done
 
-          if [ -z "$USERDATA" ]; then
-            echo "userdata partition not found - emergency shell"
+          if [ -z "$SYS_DEV" ]; then
+            echo "system partition not found - emergency shell"
             exec sh
           fi
 
-          mount -t ext4 -o rw "$USERDATA" /mnt/data || {
-            echo "Failed to mount userdata (encrypted/FBE or filesystem error) - emergency shell"
-            exec sh
-          }
-
-          IMG="/mnt/data/debian/system.img"
-          if [ ! -f "$IMG" ]; then
-            echo "Missing $IMG - emergency shell"
-            exec sh
-          fi
-
-          mount -t ext4 -o loop,rw "$IMG" /newroot || {
-            echo "Failed to loop-mount $IMG - emergency shell"
+          mount -t ext4 -o rw "$SYS_DEV" /newroot || {
+            echo "Failed to mount $SYS_DEV - emergency shell"
             exec sh
           }
 
@@ -230,39 +264,38 @@ jobs:
 
           (cd work/initrd && find . | cpio -o -H newc | gzip > ../initramfs.cpio.gz)
 
-      - name: Build standalone boot.img (no lk2nd) and raw /data/debian/system.img
+      - name: Build standalone 4.9 boot.img and raw system.img
         run: |
-          mkdir -p work/payload/debian work/rootfs/lib
+          mkdir -p work/payload work/rootfs/lib
           if [ -d work/kout_modules/lib/modules ]; then
             sudo cp -a work/kout_modules/lib/modules work/rootfs/lib/
           fi
 
-          cat work/Image.gz work/sdm429-samsung-gtowifi.dtb > work/Image.gz-dtb
           mkbootimg \
             --kernel work/Image.gz-dtb \
             --ramdisk work/initramfs.cpio.gz \
             --base 0x80000000 \
             --pagesize 2048 \
-            --cmdline "root=/dev/block/bootdevice/by-name/userdata rw rootwait console=tty0" \
+            --cmdline "root=/dev/block/bootdevice/by-name/system rw rootwait console=tty0 systemd.unified_cgroup_hierarchy=0" \
             -o work/payload/boot.img
           printf "SEANDROIDENFORCE" >> work/payload/boot.img
           ls -lh work/payload/boot.img
 
-          truncate -s "${{ github.event.inputs.system_img_mb }}M" work/payload/debian/system.img
-          mkfs.ext4 -F -L debian_sys -d work/rootfs work/payload/debian/system.img
-          ls -lh work/payload/debian/system.img
+          truncate -s "${{ github.event.inputs.system_img_mb }}M" work/payload/system.img
+          mkfs.ext4 -F -L system -d work/rootfs work/payload/system.img
+          ls -lh work/payload/system.img
 
-      - name: Assemble loop-mount TWRP ZIP
+      - name: Assemble auto-flash TWRP ZIP
         run: |
           test -x installer/update-binary
           rm -rf work/zip_build
           mkdir -p work/zip_build/META-INF/com/google/android
           cp installer/update-binary work/zip_build/META-INF/com/google/android/update-binary
-          printf 'ui_print("Flashing Debian loop-mount image...");\n' > work/zip_build/META-INF/com/google/android/updater-script
+          printf 'ui_print("Flashing Debian 4.9 direct images...");\n' > work/zip_build/META-INF/com/google/android/updater-script
           chmod 0755 work/zip_build/META-INF/com/google/android/update-binary
 
           mv work/payload work/zip_build/payload
-          ZIP_OUT="$PWD/debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-loop-twrp.zip"
+          ZIP_OUT="$PWD/debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-4.9-direct-twrp.zip"
           (
             cd work/zip_build
             zip -r0 "$ZIP_OUT" META-INF payload
@@ -272,6 +305,6 @@ jobs:
       - name: Upload TWRP Flashable ZIP Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-loop-twrp
-          path: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-loop-twrp.zip
+          name: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-4.9-direct-twrp
+          path: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-4.9-direct-twrp.zip
           retention-days: 14
