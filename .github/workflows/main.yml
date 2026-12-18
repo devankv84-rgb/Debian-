@@ -1,4 +1,4 @@
-name: Build Mainline Kernel + RTL88xxAU + Debian TWRP ZIP (gtowifi)
+name: Build Debian Loop-Mount TWRP ZIP (gtolte)
 
 on:
   workflow_dispatch:
@@ -7,10 +7,6 @@ on:
         description: 'Kernel branch in yarons/linux_msm89x7'
         required: true
         default: 'gtowifi/android-7.2.8-r21'
-      lk2nd_version:
-        description: 'Release tag from msm8916-mainline/lk2nd'
-        required: true
-        default: '23.1'
       debian_release:
         description: 'Debian Release (trixie or bookworm)'
         required: true
@@ -19,9 +15,13 @@ on:
         description: 'Desktop Environment (lxqt or xfce)'
         required: true
         default: 'lxqt'
+      system_img_mb:
+        description: 'Raw ext4 system.img size in MB (placed at /data/debian/system.img)'
+        required: true
+        default: '4096'
 
 jobs:
-  build-all:
+  build-loop-twrp:
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -39,24 +39,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev dwarves cpio kmod curl xz-utils \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3 \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3 e2fsprogs \
             mkbootimg qemu-user qemu-user-binfmt binfmt-support arch-install-scripts zip git
 
-      - name: Clone and compile mainline kernel for gtowifi
+      - name: Clone and compile mainline kernel
         run: |
           GH="https://github.com"
           git clone --depth 1 -b "${{ github.event.inputs.kernel_branch }}" \
             "$GH/yarons/linux_msm89x7.git" work/kernel
 
-          mkdir -p work/kout work/payload
+          mkdir -p work/kout work/payload work/kout_modules
           cd work/kernel
 
-          # Use shared msm8916_defconfig
           make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- msm8916_defconfig
 
-          # Enable MSM8937/SDM429 SoC drivers, Adreno GPU, USB OTG, initramfs, and RTW88 Wi-Fi
           ./scripts/config --file ../kout/.config \
             -e BLK_DEV_INITRD \
+            -e BLK_DEV_LOOP \
+            -e EXT4_FS \
             -e RD_GZIP \
             -e PINCTRL_MSM8937 \
             -e MSM_GCC_8937 \
@@ -75,16 +75,16 @@ jobs:
             -m RTW88_8821AU
           make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 
-          # Compile Image.gz, DTBs, and kernel modules
           make -j$(nproc) O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image.gz dtbs modules
-          make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../payload modules_install
+          make O=../kout ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../kout_modules modules_install
 
-          # Copy kernel Image.gz and gtowifi Device Tree Blob
-          cp ../kout/arch/arm64/boot/Image.gz ../payload/
-          find ../kout/arch/arm64/boot/dts/qcom -name "*gtowifi*.dtb" -exec cp {} ../payload/sdm429-samsung-gtowifi.dtb \;
-          ls -lh ../payload/sdm429-samsung-gtowifi.dtb
+          cp ../kout/arch/arm64/boot/Image.gz ../work/Image.gz
+          DTB_PATH=$(find ../kout/arch/arm64/boot/dts/qcom -name "*gtowifi*.dtb" | head -n 1)
+          test -n "$DTB_PATH"
+          cp "$DTB_PATH" ../work/sdm429-samsung-gtowifi.dtb
+          ls -lh ../work/sdm429-samsung-gtowifi.dtb
 
-      - name: Cross-compile out-of-tree rtl88xxau (88XXau.ko) driver (optional fallback to mainline rtw88)
+      - name: Cross-compile out-of-tree rtl88xxau (88XXau.ko)
         run: |
           GH="https://github.com"
           git clone --depth 1 "$GH/aircrack-ng/rtl8812au.git" work/rtl8812au
@@ -102,39 +102,36 @@ jobs:
             CONFIG_PLATFORM_I386_PC=n \
             CONFIG_PLATFORM_ARM64_RPI=y \
             modules; then
-            mkdir -p "../payload/lib/modules/$KVER/extra"
-            cp 88XXau.ko "../payload/lib/modules/$KVER/extra/"
-            aarch64-linux-gnu-strip --strip-unneeded "../payload/lib/modules/$KVER/extra/88XXau.ko"
-            depmod -b ../payload "$KVER"
+            mkdir -p "../kout_modules/lib/modules/$KVER/extra"
+            cp 88XXau.ko "../kout_modules/lib/modules/$KVER/extra/"
+            aarch64-linux-gnu-strip --strip-unneeded "../kout_modules/lib/modules/$KVER/extra/88XXau.ko"
+            depmod -b ../kout_modules "$KVER"
             echo "Out-of-tree 88XXau.ko built successfully."
           else
-            echo "Out-of-tree 88XXau.ko skipped; using mainline rtw88_8812au / rtw88_8821au modules."
+            echo "Out-of-tree 88XXau.ko skipped; using mainline rtw88 modules."
           fi
 
-          # Remove build/source symlinks from modules directory before zipping
-          find ../payload/lib/modules -type l -delete
+          find ../kout_modules/lib/modules -type l -delete
 
       - name: Export official Debian ARM64 rootfs via Docker
         run: |
           REL="${{ github.event.inputs.debian_release }}"
           mkdir -p work/rootfs
 
-          # Pull official ARM64 Debian slim image and export its clean root filesystem
           docker pull --platform linux/arm64 "debian:${REL}-slim"
           CID=$(docker create --platform linux/arm64 "debian:${REL}-slim")
           docker export "$CID" | sudo tar -xpf - -C work/rootfs
           docker rm "$CID"
 
-          # Remove Docker-specific marker file and copy QEMU + DNS for chroot setup
           sudo rm -f work/rootfs/.dockerenv
-          sudo cp /usr/bin/qemu-aarch64 work/rootfs/usr/bin/
+          QEMU_BIN=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          sudo cp "$QEMU_BIN" work/rootfs/usr/bin/
           sudo cp /etc/resolv.conf work/rootfs/etc/resolv.conf
 
       - name: Configure Debian, Desktop, Mesa, and Networking
         run: |
-          echo "gtowifi" | sudo tee work/rootfs/etc/hostname
+          echo "gtolte" | sudo tee work/rootfs/etc/hostname
 
-          # Enable contrib, non-free, and non-free-firmware in existing debian.sources
           if [ -f work/rootfs/etc/apt/sources.list.d/debian.sources ]; then
             sudo sed -i 's/Components: main/Components: main contrib non-free non-free-firmware/g' \
               work/rootfs/etc/apt/sources.list.d/debian.sources
@@ -158,10 +155,8 @@ jobs:
             firmware-realtek usb-modeswitch iw busybox-static \
             sudo nano dbus-x11 polkitd pkexec systemd-timesyncd
 
-          # Auto-load 88XXau module at boot if built
           echo "88XXau" > /etc/modules-load.d/rtl88xxau.conf
 
-          # Prevent NetworkManager MAC randomization issues with rtl88xxau
           mkdir -p /etc/NetworkManager/conf.d
           cat << 'NMCONF' > /etc/NetworkManager/conf.d/rtl88xxau.conf
           [device]
@@ -179,16 +174,11 @@ jobs:
 
           sudo chmod +x work/rootfs/setup.sh
           sudo arch-chroot work/rootfs /setup.sh
-          sudo rm -f work/rootfs/setup.sh work/rootfs/usr/bin/qemu-aarch64
+          sudo rm -f work/rootfs/setup.sh work/rootfs/usr/bin/qemu-aarch64*
 
-      - name: Build ARM64 initramfs and combined lk2nd + mainline boot.img
+      - name: Build ARM64 loop-mount initramfs for /data/debian/system.img
         run: |
-          GH="https://github.com"
-          curl -L -f -o work/lk2nd-raw.img \
-            "$GH/msm8916-mainline/lk2nd/releases/download/${{ github.event.inputs.lk2nd_version }}/lk2nd-msm8952.img"
-
-          # Build minimal ARM64 initramfs using busybox-static from the ARM64 rootfs
-          mkdir -p work/initrd/bin work/initrd/proc work/initrd/sys work/initrd/dev work/initrd/newroot
+          mkdir -p work/initrd/bin work/initrd/proc work/initrd/sys work/initrd/dev work/initrd/mnt/data work/initrd/newroot
           sudo cp work/rootfs/bin/busybox work/initrd/bin/busybox
 
           cat << 'EOF' > work/initrd/init
@@ -198,16 +188,38 @@ jobs:
           mount -t sysfs sysfs /sys
           mount -t devtmpfs devtmpfs /dev
 
-          # Wait up to 10 seconds for eMMC userdata partition to enumerate
+          USERDATA=""
           for i in $(seq 1 10); do
-            USERDATA=$(blkid | grep -i 'PARTLABEL="userdata"' | cut -d: -f1 | head -n 1)
-            [ -z "$USERDATA" ] && [ -b /dev/mmcblk0p65 ] && USERDATA="/dev/mmcblk0p65"
-            [ -n "$USERDATA" ] && [ -b "$USERDATA" ] && break
+            for P in \
+              /dev/block/bootdevice/by-name/userdata \
+              /dev/block/platform/soc/*/by-name/userdata \
+              /dev/block/by-name/userdata; do
+              if [ -b "$P" ]; then
+                USERDATA="$P"
+                break 2
+              fi
+            done
             sleep 1
           done
 
-          mount -t ext4 -o rw "$USERDATA" /newroot || {
-            echo "Failed to mount $USERDATA - dropping to emergency shell"
+          if [ -z "$USERDATA" ]; then
+            echo "userdata partition not found - emergency shell"
+            exec sh
+          fi
+
+          mount -t ext4 -o rw "$USERDATA" /mnt/data || {
+            echo "Failed to mount userdata (encrypted/FBE or filesystem error) - emergency shell"
+            exec sh
+          }
+
+          IMG="/mnt/data/debian/system.img"
+          if [ ! -f "$IMG" ]; then
+            echo "Missing $IMG - emergency shell"
+            exec sh
+          fi
+
+          mount -t ext4 -o loop,rw "$IMG" /newroot || {
+            echo "Failed to loop-mount $IMG - emergency shell"
             exec sh
           }
 
@@ -218,42 +230,48 @@ jobs:
 
           (cd work/initrd && find . | cpio -o -H newc | gzip > ../initramfs.cpio.gz)
 
-          # Concatenate Image.gz + DTB and pack mainline Android boot.img
-          cat work/payload/Image.gz work/payload/sdm429-samsung-gtowifi.dtb > work/Image.gz-dtb
+      - name: Build standalone boot.img (no lk2nd) and raw /data/debian/system.img
+        run: |
+          mkdir -p work/payload/debian work/rootfs/lib
+          if [ -d work/kout_modules/lib/modules ]; then
+            sudo cp -a work/kout_modules/lib/modules work/rootfs/lib/
+          fi
+
+          cat work/Image.gz work/sdm429-samsung-gtowifi.dtb > work/Image.gz-dtb
           mkbootimg \
             --kernel work/Image.gz-dtb \
             --ramdisk work/initramfs.cpio.gz \
             --base 0x80000000 \
             --pagesize 2048 \
-            --cmdline "root=PARTLABEL=userdata rw rootwait console=tty0" \
-            -o work/mainline-boot.img
+            --cmdline "root=/dev/block/bootdevice/by-name/userdata rw rootwait console=tty0" \
+            -o work/payload/boot.img
+          printf "SEANDROIDENFORCE" >> work/payload/boot.img
+          ls -lh work/payload/boot.img
 
-          # Combine lk2nd + mainline-boot.img + Samsung SEANDROIDENFORCE trailer
-          cat work/lk2nd-raw.img work/mainline-boot.img > work/payload/lk2nd.img
-          printf "SEANDROIDENFORCE" >> work/payload/lk2nd.img
-          ls -lh work/payload/lk2nd.img
+          truncate -s "${{ github.event.inputs.system_img_mb }}M" work/payload/debian/system.img
+          mkfs.ext4 -F -L debian_sys -d work/rootfs work/payload/debian/system.img
+          ls -lh work/payload/debian/system.img
 
-      - name: Compress Debian ARM64 rootfs tarball
+      - name: Assemble loop-mount TWRP ZIP
         run: |
-          sudo tar -czpf work/payload/debian-arm64-gtowifi.tar.gz -C work/rootfs .
-          sudo rm -rf work/rootfs
-
-      - name: Assemble TWRP Flashable ZIP
-        run: |
+          test -x installer/update-binary
+          rm -rf work/zip_build
           mkdir -p work/zip_build/META-INF/com/google/android
           cp installer/update-binary work/zip_build/META-INF/com/google/android/update-binary
-          touch work/zip_build/META-INF/com/google/android/updater-script
-          chmod +x work/zip_build/META-INF/com/google/android/update-binary
+          printf 'ui_print("Flashing Debian loop-mount image...");\n' > work/zip_build/META-INF/com/google/android/updater-script
+          chmod 0755 work/zip_build/META-INF/com/google/android/update-binary
 
           mv work/payload work/zip_build/payload
+          ZIP_OUT="$PWD/debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-loop-twrp.zip"
           (
             cd work/zip_build
-            zip -r0 "../../debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi.zip" META-INF payload
+            zip -r0 "$ZIP_OUT" META-INF payload
           )
+          ls -lh "$ZIP_OUT"
 
       - name: Upload TWRP Flashable ZIP Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi
-          path: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-gtowifi.zip
+          name: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-loop-twrp
+          path: debian-${{ github.event.inputs.debian_release }}-${{ github.event.inputs.desktop_env }}-loop-twrp.zip
           retention-days: 14
